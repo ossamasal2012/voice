@@ -1,3 +1,4 @@
+import Peer, { type DataConnection } from 'peerjs';
 import { normalizeRoomCode } from '../audioEngineLogic';
 
 export type SignalingRole = 'host' | 'receiver';
@@ -32,14 +33,27 @@ export interface SignalingClient {
   destroy: () => void;
 }
 
+function isKnownStaticOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host.endsWith('.github.io') ||
+    host.endsWith('.netlify.app') ||
+    host.endsWith('.pages.dev') ||
+    window.location.protocol === 'file:'
+  );
+}
+
 export function createSignalingClient(
   role: SignalingRole,
   clientId: string,
-  onMessage: (msg: SignalingMessage, via: 'ws' | 'http' | 'bc') => void,
+  onMessage: (msg: SignalingMessage, via: 'ws' | 'http' | 'bc' | 'peerjs') => void,
   onStatus: (connected: boolean, label: string) => void,
   onBinary?: (buf: ArrayBuffer) => void
 ): SignalingClient {
+  const staticOnly = isKnownStaticOrigin();
   const serverOrigin =
+    !staticOnly &&
     typeof window !== 'undefined' &&
     (window.location.protocol === 'http:' || window.location.protocol === 'https:')
       ? window.location.origin
@@ -56,9 +70,38 @@ export function createSignalingClient(
   let httpPollTimer: ReturnType<typeof setInterval> | null = null;
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let usingHttp = false;
-
   let httpFallbackDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let usingHttp = false;
+  let usingPeerJs = false;
+
+  // PeerJS fallback state for static hosts (e.g. GitHub Pages)
+  let pjsPeer: Peer | null = null;
+  let pjsRxConn: DataConnection | null = null;
+  const pjsHostConns = new Map<string, DataConnection>();
+
+  const stopPeerJs = () => {
+    usingPeerJs = false;
+    try {
+      pjsRxConn?.close();
+    } catch {
+      // ignore
+    }
+    pjsRxConn = null;
+    for (const c of pjsHostConns.values()) {
+      try {
+        c.close();
+      } catch {
+        // ignore
+      }
+    }
+    pjsHostConns.clear();
+    try {
+      pjsPeer?.destroy();
+    } catch {
+      // ignore
+    }
+    pjsPeer = null;
+  };
 
   const stopHttpPolling = () => {
     usingHttp = false;
@@ -69,6 +112,158 @@ export function createSignalingClient(
     if (httpPollTimer) {
       clearInterval(httpPollTimer);
       httpPollTimer = null;
+    }
+  };
+
+  const startPeerJsSignaling = (roomCode: string) => {
+    if (destroyed) return;
+    stopHttpPolling();
+    stopPeerJs();
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    usingPeerJs = true;
+    const targetRoom = normalizeRoomCode(roomCode);
+    const hostPeerId = `sadalink-room-${targetRoom}`;
+
+    onStatus(false, 'جاري الربط السحابي (P2P)...');
+
+    try {
+      const peer =
+        role === 'host'
+          ? new Peer(hostPeerId, { debug: 0 })
+          : new Peer({ debug: 0 });
+      pjsPeer = peer;
+
+      peer.on('open', () => {
+        if (destroyed || activeRoom !== targetRoom || pjsPeer !== peer) return;
+        if (role === 'host') {
+          onStatus(true, 'P2P · متصل');
+          onMessage(
+            { type: 'room-created', roomCode: targetRoom, clientId, receiverCount: pjsHostConns.size },
+            'peerjs'
+          );
+        } else {
+          const conn = peer.connect(hostPeerId, {
+            reliable: true,
+            metadata: { clientId },
+          });
+          pjsRxConn = conn;
+
+          const timeoutId = setTimeout(() => {
+            if (!conn.open && !destroyed && activeRoom === targetRoom) {
+              onMessage(
+                {
+                  type: 'error',
+                  code: 'ROOM_NOT_FOUND',
+                  message:
+                    'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+                },
+                'peerjs'
+              );
+            }
+          }, 5000);
+
+          conn.on('open', () => {
+            clearTimeout(timeoutId);
+            if (destroyed || activeRoom !== targetRoom) return;
+            onStatus(true, 'P2P · متصل');
+            onMessage(
+              { type: 'room-joined', roomCode: targetRoom, clientId, hostId: hostPeerId },
+              'peerjs'
+            );
+          });
+
+          conn.on('data', (raw) => {
+            if (destroyed || activeRoom !== targetRoom) return;
+            if (raw instanceof ArrayBuffer) {
+              onBinary?.(raw);
+              return;
+            }
+            if (ArrayBuffer.isView(raw)) {
+              const view = raw as ArrayBufferView;
+              const copy = new Uint8Array(view.byteLength);
+              copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+              onBinary?.(copy.buffer);
+              return;
+            }
+            if (raw && typeof raw === 'object') {
+              onMessage(raw as SignalingMessage, 'peerjs');
+            }
+          });
+
+          conn.on('close', () => {
+            clearTimeout(timeoutId);
+            if (!destroyed && activeRoom === targetRoom) {
+              onStatus(false, 'انقطع اتصال الغرفة');
+              onMessage({ type: 'host-left', roomCode: targetRoom }, 'peerjs');
+            }
+          });
+
+          conn.on('error', () => {
+            clearTimeout(timeoutId);
+          });
+        }
+      });
+
+      if (role === 'host') {
+        peer.on('connection', (conn) => {
+          if (destroyed || activeRoom !== targetRoom || pjsPeer !== peer) {
+            conn.close();
+            return;
+          }
+          const meta = conn.metadata as { clientId?: string } | undefined;
+          const rxId = meta?.clientId || conn.peer || `rx-${Date.now()}`;
+
+          conn.on('open', () => {
+            pjsHostConns.set(rxId, conn);
+            onMessage(
+              { type: 'peer-joined', clientId: rxId, receiverCount: pjsHostConns.size },
+              'peerjs'
+            );
+          });
+
+          conn.on('data', (raw) => {
+            if (raw && typeof raw === 'object' && !(raw instanceof ArrayBuffer) && !ArrayBuffer.isView(raw)) {
+              const msg = raw as SignalingMessage;
+              onMessage({ ...msg, fromId: msg.fromId || rxId }, 'peerjs');
+            }
+          });
+
+          conn.on('close', () => {
+            if (pjsHostConns.get(rxId) === conn) {
+              pjsHostConns.delete(rxId);
+              onMessage(
+                { type: 'peer-left', clientId: rxId, receiverCount: pjsHostConns.size },
+                'peerjs'
+              );
+            }
+          });
+        });
+      }
+
+      peer.on('error', (err) => {
+        if (destroyed || activeRoom !== targetRoom || pjsPeer !== peer) return;
+        const type = (err as { type?: string })?.type;
+        if (type === 'peer-unavailable') {
+          onMessage(
+            {
+              type: 'error',
+              code: 'ROOM_NOT_FOUND',
+              message:
+                'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+            },
+            'peerjs'
+          );
+        } else if (type === 'unavailable-id' && role === 'host') {
+          onStatus(false, 'الرمز مستخدم · اضغط تحديث لتوليد رمز جديد');
+        } else {
+          onStatus(false, 'تعذر الاتصال السحابي');
+        }
+      });
+    } catch {
+      onStatus(false, 'وضع محلي');
     }
   };
 
@@ -103,7 +298,10 @@ export function createSignalingClient(
   };
 
   const joinViaHttp = (roomCode: string) => {
-    if (!serverOrigin || destroyed) return;
+    if (!serverOrigin || destroyed) {
+      startPeerJsSignaling(roomCode);
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) return;
     const endpoint = role === 'host' ? '/api/room/create' : '/api/room/join';
     fetch(`${serverOrigin}${endpoint}`, {
@@ -111,7 +309,14 @@ export function createSignalingClient(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ roomCode, clientId }),
     })
-      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          throw new Error('NO_BACKEND_API');
+        }
+        const data = await res.json();
+        return { ok: res.ok, data };
+      })
       .then(({ ok, data }) => {
         if (destroyed || normalizeRoomCode(roomCode) !== activeRoom) return;
         if (ws && ws.readyState === WebSocket.OPEN) return;
@@ -129,22 +334,23 @@ export function createSignalingClient(
         startHttpPolling();
         onMessage(data as SignalingMessage, 'http');
       })
-      .catch(() => {
+      .catch((err: Error) => {
         if (destroyed || (ws && ws.readyState === WebSocket.OPEN)) return;
-        onMessage(
-          {
-            type: 'error',
-            code: 'NETWORK_ERROR',
-            message: 'تعذر الوصول إلى خادم الغرف. تأكد من اتصال الجهازين بنفس الشبكة أو الرابط.',
-          },
-          'http'
-        );
+        if (err?.message === 'NO_BACKEND_API') {
+          // Hosted on static CDN without Express API -> auto-switch to PeerJS cloud signaling
+          startPeerJsSignaling(roomCode);
+          return;
+        }
+        // Try PeerJS cloud signaling automatically if server unreachable
+        startPeerJsSignaling(roomCode);
       });
   };
 
   const openWs = () => {
     if (!wsUrl || destroyed) {
-      onStatus(false, 'غير متصل بخادم');
+      if (!staticOnly) {
+        onStatus(false, 'غير متصل بخادم');
+      }
       return;
     }
     try {
@@ -153,6 +359,7 @@ export function createSignalingClient(
       socket.binaryType = 'arraybuffer';
       socket.onopen = () => {
         stopHttpPolling();
+        stopPeerJs();
         onStatus(true, 'WS · متصل');
         if (keepaliveTimer) clearInterval(keepaliveTimer);
         keepaliveTimer = setInterval(() => {
@@ -189,32 +396,35 @@ export function createSignalingClient(
           clearInterval(keepaliveTimer);
           keepaliveTimer = null;
         }
+        if (usingPeerJs) return;
         if (usingHttp) {
           onStatus(true, 'HTTP · متصل');
         } else {
-          onStatus(false, serverOrigin ? 'إعادة الاتصال...' : 'وضع محلي');
+          onStatus(false, serverOrigin ? 'إعادة الاتصال...' : 'وضع سحابي');
         }
-        if (!destroyed && !reconnectTimer) {
+        if (!destroyed && !reconnectTimer && !usingPeerJs) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
             openWs();
-          }, 1800);
+          }, 2000);
         }
       };
       socket.onerror = () => {
-        if (!usingHttp) {
-          onStatus(false, serverOrigin ? 'وضع HTTP الاحتياطي' : 'وضع محلي');
+        if (!usingHttp && !usingPeerJs) {
+          onStatus(false, 'وضع احتياطي');
         }
       };
     } catch {
-      onStatus(false, serverOrigin ? 'وضع HTTP الاحتياطي' : 'وضع محلي');
+      if (!usingPeerJs) {
+        onStatus(false, 'وضع احتياطي');
+      }
     }
   };
 
   openWs();
 
   return {
-    hasServer: () => Boolean(serverOrigin),
+    hasServer: () => Boolean(serverOrigin) || usingPeerJs,
     joinOrCreate: (roomCode: string) => {
       activeRoom = normalizeRoomCode(roomCode);
       if (httpFallbackDelayTimer) {
@@ -225,11 +435,16 @@ export function createSignalingClient(
       if (typeof BroadcastChannel !== 'undefined') {
         bc = new BroadcastChannel(`sadalink-${activeRoom}`);
         bc.onmessage = (ev) => {
-          if ((ws && ws.readyState === WebSocket.OPEN) || usingHttp) return;
+          if ((ws && ws.readyState === WebSocket.OPEN) || usingHttp || usingPeerJs) return;
           if (ev.data && ev.data.fromId !== clientId) {
             onMessage(ev.data as SignalingMessage, 'bc');
           }
         };
+      }
+
+      if (staticOnly) {
+        startPeerJsSignaling(activeRoom);
+        return;
       }
 
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -252,16 +467,8 @@ export function createSignalingClient(
         } else {
           joinViaHttp(activeRoom);
         }
-      } else if (bc) {
-        bc.postMessage({
-          type: role === 'host' ? 'bc-host-ready' : 'peer-joined',
-          roomCode: activeRoom,
-          clientId,
-          fromId: clientId,
-        });
-        if (role === 'host') {
-          onMessage({ type: 'room-created', roomCode: activeRoom, receiverCount: 0 }, 'bc');
-        }
+      } else {
+        startPeerJsSignaling(activeRoom);
       }
     },
     sendSignal: (targetId: string, payload: SignalingMessage['payload']) => {
@@ -275,6 +482,26 @@ export function createSignalingClient(
             payload,
           })
         );
+      } else if (usingPeerJs) {
+        const envelope: SignalingMessage = {
+          type: 'signal',
+          roomCode: activeRoom,
+          fromId: clientId,
+          targetId,
+          payload,
+        };
+        if (role === 'host') {
+          if (targetId && pjsHostConns.has(targetId)) {
+            const c = pjsHostConns.get(targetId);
+            if (c?.open) c.send(envelope);
+          } else {
+            for (const c of pjsHostConns.values()) {
+              if (c.open) c.send(envelope);
+            }
+          }
+        } else if (pjsRxConn?.open) {
+          pjsRxConn.send(envelope);
+        }
       } else if (usingHttp && serverOrigin) {
         fetch(`${serverOrigin}/api/room/signal`, {
           method: 'POST',
@@ -302,15 +529,41 @@ export function createSignalingClient(
         ws.send(buffer);
         return true;
       }
+      if (usingPeerJs && role === 'host') {
+        let sent = false;
+        for (const c of pjsHostConns.values()) {
+          if (c.open) {
+            c.send(buffer);
+            sent = true;
+          }
+        }
+        return sent;
+      }
       return false;
     },
     sendRaw: (obj: Record<string, unknown>) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(obj));
+      } else if (usingPeerJs) {
+        const msg = { ...obj, fromId: clientId };
+        if (role === 'host') {
+          const targetId = typeof obj.targetId === 'string' ? obj.targetId : '';
+          if (targetId && pjsHostConns.has(targetId)) {
+            const c = pjsHostConns.get(targetId);
+            if (c?.open) c.send(msg);
+          } else {
+            for (const c of pjsHostConns.values()) {
+              if (c.open) c.send(msg);
+            }
+          }
+        } else if (pjsRxConn?.open) {
+          pjsRxConn.send(msg);
+        }
       }
     },
     leave: () => {
       stopHttpPolling();
+      stopPeerJs();
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'leave-room' }));
       }
@@ -323,6 +576,7 @@ export function createSignalingClient(
     destroy: () => {
       destroyed = true;
       stopHttpPolling();
+      stopPeerJs();
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (bc) bc.close();
