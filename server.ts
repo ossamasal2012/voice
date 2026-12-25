@@ -167,7 +167,7 @@ async function startServer() {
     if (!room || !isHostActive(room) || !room.hostId) {
       res.status(404).json({
         code: 'ROOM_NOT_FOUND',
-        error: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+        error: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الغرفة على جهاز الشخص الأول.',
       });
       return;
     }
@@ -265,13 +265,17 @@ async function startServer() {
     ws.on('message', (rawMsg, isBinary) => {
       if (isBinary) {
         const meta = clientMeta.get(ws);
-        if (!meta || meta.role !== 'host') return;
+        if (!meta) return;
         const room = rooms.get(meta.roomCode);
         if (!room) return;
-        for (const [, rx] of room.receivers) {
-          if (rx && rx.readyState === WebSocket.OPEN) {
-            rx.send(rawMsg, { binary: true });
+        if (meta.role === 'host') {
+          for (const [, rx] of room.receivers) {
+            if (rx && rx.readyState === WebSocket.OPEN) {
+              rx.send(rawMsg, { binary: true });
+            }
           }
+        } else if (room.host && room.host.readyState === WebSocket.OPEN) {
+          room.host.send(rawMsg, { binary: true });
         }
         return;
       }
@@ -354,7 +358,7 @@ async function startServer() {
           sendJson(ws, {
             type: 'error',
             code: 'ROOM_NOT_FOUND',
-            message: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+            message: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الغرفة على جهاز الشخص الأول.',
           });
           return;
         }
@@ -426,6 +430,28 @@ async function startServer() {
         const room = rooms.get(meta.roomCode);
         if (room && room.hostId) {
           deliverToClient(room, room.hostId, room.host, { type: 'relay-rtt', fromId: meta.id, ms: msg.ms });
+        }
+        return;
+      }
+
+      if (type === 'media-state') {
+        const meta = clientMeta.get(ws);
+        if (!meta) return;
+        const room = rooms.get(meta.roomCode);
+        if (!room) return;
+        const payload = {
+          type: 'media-state',
+          fromId: meta.id,
+          fromRole: meta.role,
+          camera: Boolean(msg.camera),
+          mic: Boolean(msg.mic),
+        };
+        if (meta.role === 'host') {
+          for (const [rxId, rxWs] of room.receivers) {
+            deliverToClient(room, rxId, rxWs, payload);
+          }
+        } else if (room.hostId) {
+          deliverToClient(room, room.hostId, room.host, payload);
         }
         return;
       }

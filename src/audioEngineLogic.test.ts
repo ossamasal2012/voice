@@ -9,6 +9,10 @@ import {
   int16ToFloat32,
   computeAudioLevel,
   samplesToLatencyMs,
+  formatMediaStatusLabel,
+  encodeVideoRelayPacket,
+  isVideoRelayPacket,
+  extractVideoRelayPayload,
 } from './audioEngineLogic';
 
 test('room code normalization and validation', () => {
@@ -67,4 +71,22 @@ test('audio level computation and sample-to-ms latency math', () => {
 
   const quantumMs = samplesToLatencyMs(128, 48000);
   assert.ok(Math.abs(quantumMs - 2.6666667) < 0.001);
+});
+
+test('formatMediaStatusLabel reports accurate camera and mic states', () => {
+  assert.equal(formatMediaStatusLabel(true, true), 'كاميرا + ميكروفون');
+  assert.equal(formatMediaStatusLabel(true, false), 'كاميرا فقط');
+  assert.equal(formatMediaStatusLabel(false, true), 'ميكروفون فقط');
+  assert.equal(formatMediaStatusLabel(false, false), 'مكتوم / صامت');
+});
+
+test('SDV1 video relay packet wraps and extracts JPEG payloads without colliding with PCM', () => {
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]);
+  const packet = encodeVideoRelayPacket(fakeJpeg);
+  assert.equal(isVideoRelayPacket(packet), true);
+  assert.deepEqual(extractVideoRelayPayload(packet), fakeJpeg);
+
+  const pcmSample = float32ToInt16(new Float32Array(128)).buffer as ArrayBuffer;
+  assert.equal(isVideoRelayPacket(pcmSample), false);
+  assert.equal(extractVideoRelayPayload(pcmSample), null);
 });

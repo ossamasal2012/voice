@@ -42,7 +42,7 @@ export function RoomQrCode({ joinUrl }: RoomQrCodeProps) {
       />
       <div className="text-xs text-slate-400 leading-relaxed">
         <p className="font-semibold text-slate-200 mb-1">امسح الرمز بكاميرا الجهاز الثاني</p>
-        <p>سيفتح تبويب إخراج الصوت مباشرة مع إدخال رمز الغرفة تلقائياً.</p>
+        <p>سيفتح تبويب الشخص الثاني مباشرة مع إدخال رمز الغرفة تلقائياً.</p>
       </div>
     </div>
   );

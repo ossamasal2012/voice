@@ -112,3 +112,50 @@ export function samplesToLatencyMs(samples: number, sampleRate = 48000): number 
   if (sampleRate <= 0 || samples <= 0) return 0;
   return (samples / sampleRate) * 1000;
 }
+
+/**
+ * Format Arabic status label for camera + microphone availability.
+ */
+export function formatMediaStatusLabel(cameraOn: boolean, micOn: boolean): string {
+  if (cameraOn && micOn) return 'كاميرا + ميكروفون';
+  if (cameraOn) return 'كاميرا فقط';
+  if (micOn) return 'ميكروفون فقط';
+  return 'مكتوم / صامت';
+}
+
+const SDV1_MAGIC = [0x53, 0x44, 0x56, 0x31]; // "SDV1"
+
+/**
+ * Wrap encoded JPEG frame bytes with a 4-byte "SDV1" header for multiplexed WS/DataChannel relay.
+ */
+export function encodeVideoRelayPacket(jpegBytes: Uint8Array): ArrayBuffer {
+  const out = new Uint8Array(4 + jpegBytes.byteLength);
+  out[0] = SDV1_MAGIC[0];
+  out[1] = SDV1_MAGIC[1];
+  out[2] = SDV1_MAGIC[2];
+  out[3] = SDV1_MAGIC[3];
+  out.set(jpegBytes, 4);
+  return out.buffer;
+}
+
+/**
+ * Check whether an ArrayBuffer starts with the 4-byte "SDV1" video frame header.
+ */
+export function isVideoRelayPacket(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 5) return false;
+  const view = new Uint8Array(buf, 0, 4);
+  return (
+    view[0] === SDV1_MAGIC[0] &&
+    view[1] === SDV1_MAGIC[1] &&
+    view[2] === SDV1_MAGIC[2] &&
+    view[3] === SDV1_MAGIC[3]
+  );
+}
+
+/**
+ * Extract JPEG payload bytes from an "SDV1" binary frame packet, or null if not video.
+ */
+export function extractVideoRelayPayload(buf: ArrayBuffer): Uint8Array | null {
+  if (!isVideoRelayPacket(buf)) return null;
+  return new Uint8Array(buf, 4);
+}

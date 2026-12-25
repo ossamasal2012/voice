@@ -9,8 +9,11 @@ export interface SignalingMessage {
   clientId?: string;
   hostId?: string;
   fromId?: string;
+  fromRole?: SignalingRole;
   targetId?: string;
   receiverCount?: number;
+  camera?: boolean;
+  mic?: boolean;
   code?: string;
   message?: string;
   error?: string;
@@ -158,7 +161,7 @@ export function createSignalingClient(
                   type: 'error',
                   code: 'ROOM_NOT_FOUND',
                   message:
-                    'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+                    'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الغرفة على جهاز الشخص الأول.',
                 },
                 'peerjs'
               );
@@ -225,7 +228,19 @@ export function createSignalingClient(
           });
 
           conn.on('data', (raw) => {
-            if (raw && typeof raw === 'object' && !(raw instanceof ArrayBuffer) && !ArrayBuffer.isView(raw)) {
+            if (destroyed || activeRoom !== targetRoom) return;
+            if (raw instanceof ArrayBuffer) {
+              onBinary?.(raw);
+              return;
+            }
+            if (ArrayBuffer.isView(raw)) {
+              const view = raw as ArrayBufferView;
+              const copy = new Uint8Array(view.byteLength);
+              copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+              onBinary?.(copy.buffer);
+              return;
+            }
+            if (raw && typeof raw === 'object') {
               const msg = raw as SignalingMessage;
               onMessage({ ...msg, fromId: msg.fromId || rxId }, 'peerjs');
             }
@@ -252,7 +267,7 @@ export function createSignalingClient(
               type: 'error',
               code: 'ROOM_NOT_FOUND',
               message:
-                'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+                'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الغرفة على جهاز الشخص الأول.',
             },
             'peerjs'
           );
@@ -525,19 +540,25 @@ export function createSignalingClient(
     },
     sendBinary: (buffer: ArrayBuffer) => {
       if (!activeRoom) return false;
-      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 16384) {
+      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 131072) {
         ws.send(buffer);
         return true;
       }
-      if (usingPeerJs && role === 'host') {
-        let sent = false;
-        for (const c of pjsHostConns.values()) {
-          if (c.open) {
-            c.send(buffer);
-            sent = true;
+      if (usingPeerJs) {
+        if (role === 'host') {
+          let sent = false;
+          for (const c of pjsHostConns.values()) {
+            if (c.open) {
+              c.send(buffer);
+              sent = true;
+            }
           }
+          return sent;
         }
-        return sent;
+        if (pjsRxConn?.open) {
+          pjsRxConn.send(buffer);
+          return true;
+        }
       }
       return false;
     },

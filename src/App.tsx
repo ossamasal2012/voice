@@ -1,18 +1,17 @@
 import { useMemo, useState } from 'react';
-import { Bluetooth, Check, Copy, Cpu, Mic, Radio, Volume2, Wifi } from 'lucide-react';
+import { Bluetooth, Check, Copy, Cpu, Radio, UserCheck, Users, Video, Wifi } from 'lucide-react';
 import { normalizeRoomCode } from './audioEngineLogic';
-import { MicrophoneConsole, type TransportMode } from './components/MicrophoneConsole';
-import { SpeakerConsole } from './components/SpeakerConsole';
+import { PersonConsole, type TransportMode } from './components/PersonConsole';
 
-type StudioTab = 'microphone' | 'speaker';
+type StudioTab = 'person1' | 'person2';
 
 export default function App() {
   const initialQuery = useMemo(() => {
-    if (typeof window === 'undefined') return { tab: 'microphone' as StudioTab, code: '' };
+    if (typeof window === 'undefined') return { tab: 'person1' as StudioTab, code: '' };
     const params = new URLSearchParams(window.location.search);
     const join = normalizeRoomCode(params.get('join') || '');
     return {
-      tab: (join.length >= 4 ? 'speaker' : 'microphone') as StudioTab,
+      tab: (join.length >= 4 ? 'person2' : 'person1') as StudioTab,
       code: join,
     };
   }, []);
@@ -21,12 +20,12 @@ export default function App() {
   const [transportMode, setTransportMode] = useState<TransportMode>('wifi');
   const [copiedAppUrl, setCopiedAppUrl] = useState<boolean>(false);
 
-  const txClientId = useMemo(
-    () => `tx-${Math.random().toString(36).slice(2, 9)}`,
+  const p1ClientId = useMemo(
+    () => `p1-${Math.random().toString(36).slice(2, 9)}`,
     []
   );
-  const rxClientId = useMemo(
-    () => `rx-${Math.random().toString(36).slice(2, 9)}`,
+  const p2ClientId = useMemo(
+    () => `p2-${Math.random().toString(36).slice(2, 9)}`,
     []
   );
 
@@ -50,7 +49,7 @@ export default function App() {
             <div className="flex flex-col leading-tight truncate">
               <span className="font-bold text-sm sm:text-base text-slate-100">صدى مباشر</span>
               <span dir="ltr" className="text-[11px] font-mono text-slate-400 hidden sm:inline">
-                SadaLink Audio Engine
+                SadaLink Full-Duplex A/V
               </span>
             </div>
           </div>
@@ -89,50 +88,50 @@ export default function App() {
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5 pb-4 border-b border-[#1E2838]">
           <div className="flex flex-col gap-2 max-w-2xl">
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-100">
-              جهاز ميكروفون ومخرَج صوت لاسلكي فوري
+              بث صوتي وكاميرا ثنائي الاتجاه بين شخصين
             </h1>
             <p className="text-sm text-slate-400 leading-relaxed">
-              اختر دور كل جهاز في الثواني الأولى: أنشئ غرفة على جهاز الميكروفون ثم أدخل الرمز على
-              جهاز السماعة لنقل الصوت الخام بأقل زمن تأخير فيزيائي ممكن.
+              تواصل لحظياً بصوت 128 عينة وكاميرا مباشرة: يستطيع كل من الشخص الأول والشخص الثاني
+              فتح الميكروفون والكاميرا في نفس الوقت عبر الواي فاي أو البلوتوث.
             </p>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3 w-full lg:w-auto">
-            {/* Role Tab Switcher */}
+            {/* Person Tab Switcher */}
             <div
               role="tablist"
-              aria-label="دور الجهاز"
+              aria-label="اختيار الشخص"
               className="grid grid-cols-2 p-1 rounded-xl bg-[#10151E] border border-[#1E2838] gap-1 w-full sm:w-auto"
             >
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === 'microphone'}
-                data-testid="tab-microphone"
-                onClick={() => setActiveTab('microphone')}
-                className={`min-w-0 px-2.5 sm:px-5 py-2.5 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
-                  activeTab === 'microphone'
+                aria-selected={activeTab === 'person1'}
+                data-testid="tab-person1"
+                onClick={() => setActiveTab('person1')}
+                className={`min-w-0 px-3 sm:px-5 py-2.5 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  activeTab === 'person1'
                     ? 'bg-cyan-500 text-slate-950'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                <Mic className="w-4 h-4 shrink-0" />
-                <span>الميكروفون (المرسل)</span>
+                <UserCheck className="w-4 h-4 shrink-0" />
+                <span>الشخص الأول</span>
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeTab === 'speaker'}
-                data-testid="tab-speaker"
-                onClick={() => setActiveTab('speaker')}
-                className={`min-w-0 px-2.5 sm:px-5 py-2.5 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
-                  activeTab === 'speaker'
+                aria-selected={activeTab === 'person2'}
+                data-testid="tab-person2"
+                onClick={() => setActiveTab('person2')}
+                className={`min-w-0 px-3 sm:px-5 py-2.5 rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  activeTab === 'person2'
                     ? 'bg-amber-400 text-slate-950'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                <Volume2 className="w-4 h-4 shrink-0" />
-                <span>إخراج الصوت (المستقبل)</span>
+                <Users className="w-4 h-4 shrink-0" />
+                <span>الشخص الثاني</span>
               </button>
             </div>
 
@@ -171,14 +170,15 @@ export default function App() {
           </div>
         </div>
 
-        {/* Keep both consoles mounted so switching tabs doesn't interrupt an active room or test tone */}
-        <div className={activeTab === 'microphone' ? 'block' : 'hidden'}>
-          <MicrophoneConsole transportMode={transportMode} clientId={txClientId} />
+        {/* Keep both Person consoles mounted so switching tabs keeps rooms and streams alive */}
+        <div className={activeTab === 'person1' ? 'block' : 'hidden'}>
+          <PersonConsole role="host" transportMode={transportMode} clientId={p1ClientId} />
         </div>
-        <div className={activeTab === 'speaker' ? 'block' : 'hidden'}>
-          <SpeakerConsole
+        <div className={activeTab === 'person2' ? 'block' : 'hidden'}>
+          <PersonConsole
+            role="receiver"
             transportMode={transportMode}
-            clientId={rxClientId}
+            clientId={p2ClientId}
             initialRoomCode={initialQuery.code}
           />
         </div>
@@ -189,36 +189,36 @@ export default function App() {
             <article className="bg-[#10151E] border border-[#1E2838] rounded-xl p-5 flex flex-col gap-2">
               <div className="flex items-center gap-2 text-cyan-400 text-xs font-mono-tabular font-semibold">
                 <Cpu className="w-4 h-4" />
-                <span>01 · AudioWorklet &amp; Raw PCM</span>
+                <span>01 · AudioWorklet &amp; Full-Duplex PCM</span>
               </div>
-              <h3 className="text-sm font-bold text-slate-100">مسار معالجة خام 128 عينة</h3>
+              <h3 className="text-sm font-bold text-slate-100">صوت مزدوج الاتجاه بـ 128 عينة</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                يعمل المرسل والمستقبل داخل خيط صوتي مخصص بعيداً عن واجهة المتصفح، مع تعطيل
-                خوارزميات إلغاء الصدى والضوضاء لنقل الحزم فوراً عند 48kHz.
+                يستطيع الشخص الأول والشخص الثاني إرسال واستقبال الصوت الخام 48kHz في آن واحد
+                مع تعطيل معالجات التأخير لمنح أسرع استجابة لحظية.
               </p>
             </article>
 
             <article className="bg-[#10151E] border border-[#1E2838] rounded-xl p-5 flex flex-col gap-2">
               <div className="flex items-center gap-2 text-sky-400 text-xs font-mono-tabular font-semibold">
-                <Wifi className="w-4 h-4" />
-                <span>02 · Wi-Fi + Bluetooth Direct</span>
+                <Video className="w-4 h-4" />
+                <span>02 · Live Bidirectional Camera</span>
               </div>
-              <h3 className="text-sm font-bold text-slate-100">ثنائي الاتصال والتوافق التلقائي</h3>
+              <h3 className="text-sm font-bold text-slate-100">كاميرا فورية متبادلة في الغرفة</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                في وضع الواي فاي ينشئ الخادم غرفة برمز فوري عبر WebSocket وHTTP الاحتياطي، وفي وضع
-                البلوتوث يتيح فحص الأجهزة والاقتران المباشر بدون إنترنت.
+                قنوات WebRTC sendrecv جاهزة مع مسار احتياطي تلقائي لبث الفيديو لضمان ظهور
+                الكاميرا بين الطرفين فوراً دون انقطاع عند تبديل الكاميرا الأمامية والخلفية.
               </p>
             </article>
 
             <article className="bg-[#10151E] border border-[#1E2838] rounded-xl p-5 flex flex-col gap-2">
               <div className="flex items-center gap-2 text-amber-400 text-xs font-mono-tabular font-semibold">
-                <Volume2 className="w-4 h-4" />
-                <span>03 · Zero-Jitter Output</span>
+                <Wifi className="w-4 h-4" />
+                <span>03 · Wi-Fi + Bluetooth Direct</span>
               </div>
-              <h3 className="text-sm font-bold text-slate-100">إخراج فوري بدون إعادة إرسال</h3>
+              <h3 className="text-sm font-bold text-slate-100">اتصال عبر الواي فاي أو البلوتوث</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                تنتقل حزم الصوت عبر قناة WebRTC غير مرتبة (maxRetransmits: 0) أو بث WebSocket
-                الثنائي مباشرة إلى مخزن حلقي صفري على جهاز السماعة.
+                يعمل بالربط التلقائي برمز غرفة عبر الخادم أو P2P السحابي في وضع الواي فاي، أو
+                عبر الفحص والاقتران المباشر في وضع البلوتوث.
               </p>
             </article>
           </div>
