@@ -441,7 +441,15 @@ async function startServer() {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  const shouldServeProdDist =
+    fs.existsSync(distIndex) &&
+    (process.env.NODE_ENV === 'production' ||
+      process.env.npm_lifecycle_event === 'start' ||
+      Boolean(process.env.K_SERVICE));
+
+  if (!shouldServeProdDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -449,7 +457,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(
       express.static(distDir, {
         setHeaders: (res) => {
@@ -462,9 +469,8 @@ async function startServer() {
         res.status(404).end();
         return;
       }
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+      if (fs.existsSync(distIndex)) {
+        res.sendFile(distIndex);
       } else {
         res.status(500).send('Production build missing. Run npm run build.');
       }
