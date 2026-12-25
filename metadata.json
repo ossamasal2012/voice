@@ -1,0 +1,6 @@
+{
+  "name": "SadaLink — Ultra-Low Latency Wireless Mic & Speaker",
+  "description": "Single-file HTML wireless microphone transmitter and audio output receiver over Wi-Fi and Bluetooth with ultra-low-latency WebRTC and AudioWorklet streaming.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
