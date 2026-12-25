@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -97,7 +98,7 @@ function cleanupSocket(ws: WebSocket): void {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '256kb' }));
 
@@ -449,9 +450,24 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res) => {
+          res.setHeader('Access-Control-Allow-Origin', '*');
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (/\.(js|css|map|wasm|png|svg|ico|json)$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(500).send('Production build missing. Run npm run build.');
+      }
     });
   }
 

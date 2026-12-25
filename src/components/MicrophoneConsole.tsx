@@ -223,7 +223,7 @@ export function MicrophoneConsole({ transportMode, clientId }: MicrophoneConsole
 
     let quantumSamples = 128;
     if (ctx.audioWorklet) {
-      await ctx.audioWorklet.addModule('/worklets/sada-tx-worklet.js');
+      await ctx.audioWorklet.addModule('./worklets/sada-tx-worklet.js');
       const workletNode = new AudioWorkletNode(ctx, 'sada-tx-processor', {
         numberOfInputs: 1,
         numberOfOutputs: 1,

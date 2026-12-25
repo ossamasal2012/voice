@@ -134,7 +134,7 @@ export function SpeakerConsole({ transportMode, clientId, initialRoomCode }: Spe
     rxGainNodeRef.current = gainNode;
 
     if (ctx.audioWorklet) {
-      await ctx.audioWorklet.addModule('/worklets/sada-rx-worklet.js');
+      await ctx.audioWorklet.addModule('./worklets/sada-rx-worklet.js');
       const node = new AudioWorkletNode(ctx, 'sada-rx-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
