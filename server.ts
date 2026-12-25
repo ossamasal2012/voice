@@ -1,6 +1,5 @@
 import express from 'express';
 import http from 'http';
-import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -242,27 +241,6 @@ async function startServer() {
     res.json({ messages });
   });
 
-  app.get('/download/index.html', (req, res) => {
-    const htmlPath = path.resolve(__dirname, 'index.html');
-    if (fs.existsSync(htmlPath)) {
-      let html = fs.readFileSync(htmlPath, 'utf-8');
-      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
-      if (host) {
-        const origin = `${proto}://${host}`;
-        html = html.replace(
-          '<meta name="sadalink-origin" content="" />',
-          `<meta name="sadalink-origin" content="${origin}" />`
-        );
-      }
-      res.setHeader('Content-Disposition', 'attachment; filename="index.html"');
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(html);
-    } else {
-      res.status(404).send('index.html not found');
-    }
-  });
-
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -428,14 +406,14 @@ async function startServer() {
         return;
       }
 
-      if (type === 'relay-ping') {
+      if (type === 'relay-ping' || type === 'relay-pong') {
         const meta = clientMeta.get(ws);
         if (!meta) return;
         const room = rooms.get(meta.roomCode);
         if (!room) return;
-        if (meta.role === 'receiver' && room.hostId) {
+        if (type === 'relay-ping' && meta.role === 'receiver' && room.hostId) {
           deliverToClient(room, room.hostId, room.host, { type: 'relay-ping', fromId: meta.id, t: msg.t });
-        } else if (typeof msg.targetId === 'string') {
+        } else if (type === 'relay-pong' && typeof msg.targetId === 'string') {
           deliverToClient(room, msg.targetId, room.receivers.get(msg.targetId), { type: 'relay-pong', t: msg.t });
         }
         return;
