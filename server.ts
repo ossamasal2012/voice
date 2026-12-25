@@ -18,21 +18,45 @@ interface RoomState {
   code: string;
   host: WebSocket | null;
   hostId: string | null;
-  receivers: Map<string, WebSocket>;
+  hostLastSeen: number;
+  receivers: Map<string, WebSocket | null>;
+  receiverLastSeen: Map<string, number>;
+  queues: Map<string, Record<string, unknown>[]>;
   createdAt: number;
 }
 
 const rooms = new Map<string, RoomState>();
 const clientMeta = new WeakMap<WebSocket, ClientMeta>();
+const wsAlive = new WeakMap<WebSocket, boolean>();
 
 function normalizeRoomCode(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const normalizedDigits = raw.replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)));
+  return normalizedDigits.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
 }
 
 function sendJson(ws: WebSocket | null | undefined, data: Record<string, unknown>): void {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify(data));
+}
+
+function deliverToClient(room: RoomState, targetId: string, ws: WebSocket | null | undefined, data: Record<string, unknown>): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(data));
+    return;
+  }
+  const q = room.queues.get(targetId) || [];
+  if (q.length < 100) {
+    q.push(data);
+    room.queues.set(targetId, q);
+  }
+}
+
+function isHostActive(room: RoomState | undefined): boolean {
+  if (!room || !room.hostId) return false;
+  if (room.host && room.host.readyState === WebSocket.OPEN) return true;
+  return Date.now() - room.hostLastSeen < 25000;
 }
 
 function cleanupSocket(ws: WebSocket): void {
@@ -47,20 +71,24 @@ function cleanupSocket(ws: WebSocket): void {
   if (meta.role === 'host' && room.host === ws) {
     room.host = null;
     room.hostId = null;
-    for (const [, rx] of room.receivers) {
-      sendJson(rx, { type: 'host-left', roomCode: room.code });
+    for (const [rxId, rxWs] of room.receivers) {
+      deliverToClient(room, rxId, rxWs, { type: 'host-left', roomCode: room.code });
     }
     if (room.receivers.size === 0) {
       rooms.delete(room.code);
     }
   } else if (meta.role === 'receiver') {
     room.receivers.delete(meta.id);
-    sendJson(room.host, {
-      type: 'peer-left',
-      clientId: meta.id,
-      receiverCount: room.receivers.size,
-    });
-    if (!room.host && room.receivers.size === 0) {
+    room.receiverLastSeen.delete(meta.id);
+    room.queues.delete(meta.id);
+    if (room.hostId) {
+      deliverToClient(room, room.hostId, room.host, {
+        type: 'peer-left',
+        clientId: meta.id,
+        receiverCount: room.receivers.size,
+      });
+    }
+    if (!isHostActive(room) && room.receivers.size === 0) {
       rooms.delete(room.code);
     }
   }
@@ -72,16 +100,164 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
+  app.use(express.json({ limit: '256kb' }));
+
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeRooms: rooms.size });
   });
 
-  app.get('/download/index.html', (_req, res) => {
+  // HTTP Signaling Fallback (for networks/proxies blocking WebSocket upgrade)
+  app.post('/api/room/create', (req, res) => {
+    const roomCode = normalizeRoomCode(req.body?.roomCode);
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : `host-${Date.now()}`;
+    if (roomCode.length < 4) {
+      res.status(400).json({ error: 'رمز الغرفة يجب أن يكون 4 خانات على الأقل' });
+      return;
+    }
+
+    let room = rooms.get(roomCode);
+    if (!room) {
+      room = {
+        code: roomCode,
+        host: null,
+        hostId: clientId,
+        hostLastSeen: Date.now(),
+        receivers: new Map(),
+        receiverLastSeen: new Map(),
+        queues: new Map(),
+        createdAt: Date.now(),
+      };
+      rooms.set(roomCode, room);
+    } else {
+      room.hostId = clientId;
+      room.hostLastSeen = Date.now();
+    }
+
+    if (!room.queues.has(clientId)) room.queues.set(clientId, []);
+    for (const [rxId] of room.receivers) {
+      deliverToClient(room, clientId, room.host, {
+        type: 'peer-joined',
+        clientId: rxId,
+        receiverCount: room.receivers.size,
+      });
+    }
+    res.json({ type: 'room-created', roomCode, clientId, receiverCount: room.receivers.size });
+  });
+
+  app.post('/api/room/join', (req, res) => {
+    const roomCode = normalizeRoomCode(req.body?.roomCode);
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : `rx-${Date.now()}`;
+    if (roomCode.length < 4) {
+      res.status(400).json({ error: 'يرجى إدخال رمز غرفة صحيح مكوّن من 4 إلى 12 حرفاً أو رقماً.' });
+      return;
+    }
+
+    const room = rooms.get(roomCode);
+    if (!room || !isHostActive(room) || !room.hostId) {
+      res.status(404).json({
+        code: 'ROOM_NOT_FOUND',
+        error: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
+      });
+      return;
+    }
+
+    if (!room.receivers.has(clientId)) {
+      room.receivers.set(clientId, null);
+    }
+    room.receiverLastSeen.set(clientId, Date.now());
+    if (!room.queues.has(clientId)) room.queues.set(clientId, []);
+
+    deliverToClient(room, room.hostId, room.host, {
+      type: 'peer-joined',
+      clientId,
+      receiverCount: room.receivers.size,
+    });
+
+    res.json({ type: 'room-joined', roomCode, clientId, hostId: room.hostId });
+  });
+
+  app.post('/api/room/signal', (req, res) => {
+    const roomCode = normalizeRoomCode(req.body?.roomCode);
+    const fromId = typeof req.body?.fromId === 'string' ? req.body.fromId : '';
+    const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId : '';
+    const room = rooms.get(roomCode);
+    if (!room || !fromId) {
+      res.status(404).json({ error: 'الغرفة غير موجودة' });
+      return;
+    }
+
+    const isHost = room.hostId === fromId;
+    if (isHost) room.hostLastSeen = Date.now();
+    else room.receiverLastSeen.set(fromId, Date.now());
+
+    const envelope = {
+      type: 'signal',
+      roomCode,
+      fromId,
+      fromRole: isHost ? 'host' : 'receiver',
+      payload: req.body?.payload,
+    };
+
+    if (isHost) {
+      if (targetId && room.receivers.has(targetId)) {
+        deliverToClient(room, targetId, room.receivers.get(targetId), envelope);
+      } else {
+        for (const [rxId, rxWs] of room.receivers) {
+          deliverToClient(room, rxId, rxWs, envelope);
+        }
+      }
+    } else if (room.hostId) {
+      deliverToClient(room, room.hostId, room.host, envelope);
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.get('/api/room/poll', (req, res) => {
+    const roomCode = normalizeRoomCode(req.query.roomCode);
+    const clientId = typeof req.query.clientId === 'string' ? req.query.clientId : '';
+    const room = rooms.get(roomCode);
+    if (!room || !clientId) {
+      res.json({ messages: [] });
+      return;
+    }
+    if (room.hostId === clientId) {
+      room.hostLastSeen = Date.now();
+    } else if (room.receivers.has(clientId)) {
+      room.receiverLastSeen.set(clientId, Date.now());
+    }
+    const messages = room.queues.get(clientId) || [];
+    room.queues.set(clientId, []);
+    res.json({ messages });
+  });
+
+  app.get('/download/index.html', (req, res) => {
     const htmlPath = path.resolve(__dirname, 'index.html');
     if (fs.existsSync(htmlPath)) {
+      let html = fs.readFileSync(htmlPath, 'utf-8');
+      const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+      if (host) {
+        const origin = `${proto}://${host}`;
+        html = html.replace(
+          '<meta name="sadalink-origin" content="" />',
+          `<meta name="sadalink-origin" content="${origin}" />`
+        );
+      }
       res.setHeader('Content-Disposition', 'attachment; filename="index.html"');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.sendFile(htmlPath);
+      res.send(html);
     } else {
       res.status(404).send('index.html not found');
     }
@@ -90,7 +266,23 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (wsAlive.get(ws) === false) {
+        ws.terminate();
+        continue;
+      }
+      wsAlive.set(ws, false);
+      ws.ping();
+    }
+  }, 20000);
+
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws) => {
+    wsAlive.set(ws, true);
+    ws.on('pong', () => wsAlive.set(ws, true));
+
     ws.on('message', (rawMsg, isBinary) => {
       if (isBinary) {
         const meta = clientMeta.get(ws);
@@ -98,7 +290,7 @@ async function startServer() {
         const room = rooms.get(meta.roomCode);
         if (!room) return;
         for (const [, rx] of room.receivers) {
-          if (rx.readyState === WebSocket.OPEN) {
+          if (rx && rx.readyState === WebSocket.OPEN) {
             rx.send(rawMsg, { binary: true });
           }
         }
@@ -114,6 +306,11 @@ async function startServer() {
       }
 
       const type = typeof msg.type === 'string' ? msg.type : '';
+
+      if (type === 'ping-keepalive') {
+        sendJson(ws, { type: 'pong-keepalive' });
+        return;
+      }
 
       if (type === 'create-room') {
         cleanupSocket(ws);
@@ -134,7 +331,10 @@ async function startServer() {
             code: roomCode,
             host: ws,
             hostId: clientId,
+            hostLastSeen: Date.now(),
             receivers: new Map(),
+            receiverLastSeen: new Map(),
+            queues: new Map(),
             createdAt: Date.now(),
           };
           rooms.set(roomCode, room);
@@ -144,6 +344,7 @@ async function startServer() {
           }
           room.host = ws;
           room.hostId = clientId;
+          room.hostLastSeen = Date.now();
         }
 
         clientMeta.set(ws, { id: clientId, role: 'host', roomCode });
@@ -170,16 +371,17 @@ async function startServer() {
         const clientId = typeof msg.clientId === 'string' ? msg.clientId : `rx-${Date.now()}`;
         const room = rooms.get(roomCode);
 
-        if (!room || !room.host || room.host.readyState !== WebSocket.OPEN) {
+        if (!room || !isHostActive(room) || !room.hostId) {
           sendJson(ws, {
             type: 'error',
             code: 'ROOM_NOT_FOUND',
-            message: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون على الجهاز الأول.',
+            message: 'لم يتم العثور على غرفة نشطة بهذا الرمز. تأكد من فتح الميكروفون وإنشاء الغرفة على الجهاز الأول.',
           });
           return;
         }
 
         room.receivers.set(clientId, ws);
+        room.receiverLastSeen.set(clientId, Date.now());
         clientMeta.set(ws, { id: clientId, role: 'receiver', roomCode });
 
         sendJson(ws, {
@@ -189,7 +391,7 @@ async function startServer() {
           hostId: room.hostId,
         });
 
-        sendJson(room.host, {
+        deliverToClient(room, room.hostId, room.host, {
           type: 'peer-joined',
           clientId,
           receiverCount: room.receivers.size,
@@ -214,14 +416,14 @@ async function startServer() {
 
         if (meta.role === 'host') {
           if (targetId && room.receivers.has(targetId)) {
-            sendJson(room.receivers.get(targetId), envelope);
+            deliverToClient(room, targetId, room.receivers.get(targetId), envelope);
           } else {
-            for (const [, rx] of room.receivers) {
-              sendJson(rx, envelope);
+            for (const [rxId, rxWs] of room.receivers) {
+              deliverToClient(room, rxId, rxWs, envelope);
             }
           }
-        } else {
-          sendJson(room.host, envelope);
+        } else if (room.hostId) {
+          deliverToClient(room, room.hostId, room.host, envelope);
         }
         return;
       }
@@ -231,10 +433,10 @@ async function startServer() {
         if (!meta) return;
         const room = rooms.get(meta.roomCode);
         if (!room) return;
-        if (meta.role === 'receiver') {
-          sendJson(room.host, { type: 'relay-ping', fromId: meta.id, t: msg.t });
+        if (meta.role === 'receiver' && room.hostId) {
+          deliverToClient(room, room.hostId, room.host, { type: 'relay-ping', fromId: meta.id, t: msg.t });
         } else if (typeof msg.targetId === 'string') {
-          sendJson(room.receivers.get(msg.targetId), { type: 'relay-pong', t: msg.t });
+          deliverToClient(room, msg.targetId, room.receivers.get(msg.targetId), { type: 'relay-pong', t: msg.t });
         }
         return;
       }
@@ -243,8 +445,8 @@ async function startServer() {
         const meta = clientMeta.get(ws);
         if (!meta || meta.role !== 'receiver') return;
         const room = rooms.get(meta.roomCode);
-        if (room && room.host) {
-          sendJson(room.host, { type: 'relay-rtt', fromId: meta.id, ms: msg.ms });
+        if (room && room.hostId) {
+          deliverToClient(room, room.hostId, room.host, { type: 'relay-rtt', fromId: meta.id, ms: msg.ms });
         }
         return;
       }

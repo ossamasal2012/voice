@@ -13,6 +13,7 @@ import {
 
 test('room code normalization and validation', () => {
   assert.equal(normalizeRoomCode('  ab-92 1x '), 'AB921X');
+  assert.equal(normalizeRoomCode('١٢٣٤٥٦'), '123456');
   assert.equal(isValidRoomCode('ab-92'), true);
   assert.equal(isValidRoomCode('123'), false);
   assert.equal(isValidRoomCode(''), false);

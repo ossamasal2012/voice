@@ -1,5 +1,7 @@
 export function normalizeRoomCode(raw: string): string {
-  return raw
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  const normalizedDigits = raw.replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)));
+  return normalizedDigits
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '')

@@ -15,6 +15,7 @@
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="sadalink-origin" content="" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -1229,7 +1230,11 @@
         // 1. PURE AUDIO & ROOM LOGIC
         // =========================================================================
         function normalizeRoomCode(raw) {
-          return String(raw || '')
+          var arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+          var str = String(raw || '').replace(/[٠-٩]/g, function (d) {
+            return String(arabicDigits.indexOf(d));
+          });
+          return str
             .trim()
             .toUpperCase()
             .replace(/[^A-Z0-9]/g, '')
@@ -1629,31 +1634,132 @@
         });
 
         // =========================================================================
-        // 5. SIGNALING TRANSPORT (WEBSOCKET + BROADCASTCHANNEL FALLBACK)
+        // 5. SIGNALING TRANSPORT (WEBSOCKET + HTTP FALLBACK + BROADCAST)
         // =========================================================================
+        function getServerOrigin() {
+          if (location.protocol === 'http:' || location.protocol === 'https:') {
+            return location.origin;
+          }
+          var meta = document.querySelector('meta[name="sadalink-origin"]');
+          var content = meta ? meta.getAttribute('content') : '';
+          return content ? content.replace(/\/+$/, '') : '';
+        }
+
         function getWsUrl() {
-          if (location.protocol !== 'http:' && location.protocol !== 'https:') return null;
-          var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-          return proto + '//' + location.host + '/ws';
+          var origin = getServerOrigin();
+          if (!origin) return null;
+          return origin.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/ws';
         }
 
         function createSignalingClient(role, onMessage, onStatus, onBinary) {
+          var serverOrigin = getServerOrigin();
           var wsUrl = getWsUrl();
           var ws = null;
           var bc = null;
           var activeRoom = '';
           var destroyed = false;
+          var httpPollTimer = null;
+          var keepaliveTimer = null;
+          var reconnectTimer = null;
+          var usingHttp = false;
+
+          function stopHttpPolling() {
+            usingHttp = false;
+            if (httpPollTimer) {
+              clearInterval(httpPollTimer);
+              httpPollTimer = null;
+            }
+          }
+
+          function startHttpPolling() {
+            if (!serverOrigin || !activeRoom || destroyed) return;
+            usingHttp = true;
+            onStatus(true, 'HTTP · متصل');
+            if (httpPollTimer) clearInterval(httpPollTimer);
+            httpPollTimer = setInterval(function () {
+              if (!activeRoom || destroyed || (ws && ws.readyState === WebSocket.OPEN)) {
+                stopHttpPolling();
+                return;
+              }
+              fetch(
+                serverOrigin +
+                  '/api/room/poll?roomCode=' +
+                  encodeURIComponent(activeRoom) +
+                  '&clientId=' +
+                  encodeURIComponent(state.clientId)
+              )
+                .then(function (r) {
+                  return r.ok ? r.json() : null;
+                })
+                .then(function (data) {
+                  if (data && Array.isArray(data.messages)) {
+                    data.messages.forEach(function (m) {
+                      onMessage(m, 'http');
+                    });
+                  }
+                })
+                .catch(function () {});
+            }, 250);
+          }
+
+          function joinViaHttp(roomCode) {
+            if (!serverOrigin) return false;
+            var endpoint = role === 'host' ? '/api/room/create' : '/api/room/join';
+            fetch(serverOrigin + endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ roomCode: roomCode, clientId: state.clientId }),
+            })
+              .then(function (res) {
+                return res.json().then(function (data) {
+                  return { ok: res.ok, data: data };
+                });
+              })
+              .then(function (result) {
+                if (!result.ok) {
+                  onMessage(
+                    {
+                      type: 'error',
+                      code: result.data && result.data.code,
+                      message: (result.data && result.data.error) || 'تعذر العثور على الغرفة',
+                    },
+                    'http'
+                  );
+                  return;
+                }
+                startHttpPolling();
+                onMessage(result.data, 'http');
+              })
+              .catch(function () {
+                onMessage(
+                  {
+                    type: 'error',
+                    code: 'NETWORK_ERROR',
+                    message: 'تعذر الوصول إلى خادم الغرف. تأكد من اتصال الجهازين بالإنترنت أو نفس الشبكة.',
+                  },
+                  'http'
+                );
+              });
+            return true;
+          }
 
           function openWs() {
             if (!wsUrl || destroyed) {
-              onStatus(false, 'محلي (بدون خادم)');
+              onStatus(false, 'غير متصل بخادم');
               return;
             }
             try {
               ws = new WebSocket(wsUrl);
               ws.binaryType = 'arraybuffer';
               ws.onopen = function () {
+                stopHttpPolling();
                 onStatus(true, 'WS · متصل');
+                if (keepaliveTimer) clearInterval(keepaliveTimer);
+                keepaliveTimer = setInterval(function () {
+                  if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'ping-keepalive' }));
+                  }
+                }, 15000);
                 if (activeRoom) {
                   ws.send(
                     JSON.stringify({
@@ -1670,31 +1776,51 @@
                   return;
                 }
                 try {
-                  onMessage(JSON.parse(ev.data), 'ws');
+                  var parsed = JSON.parse(ev.data);
+                  if (parsed && parsed.type === 'pong-keepalive') return;
+                  onMessage(parsed, 'ws');
                 } catch (_err) {}
               };
               ws.onclose = function () {
-                onStatus(false, 'محلي (Broadcast)');
+                if (keepaliveTimer) {
+                  clearInterval(keepaliveTimer);
+                  keepaliveTimer = null;
+                }
+                if (usingHttp) {
+                  onStatus(true, 'HTTP · متصل');
+                } else {
+                  onStatus(false, serverOrigin ? 'إعادة الاتصال...' : 'وضع محلي');
+                }
+                if (!destroyed && !reconnectTimer) {
+                  reconnectTimer = setTimeout(function () {
+                    reconnectTimer = null;
+                    openWs();
+                  }, 1800);
+                }
               };
               ws.onerror = function () {
-                onStatus(false, 'محلي (Broadcast)');
+                if (!usingHttp) {
+                  onStatus(false, serverOrigin ? 'وضع HTTP الاحتياطي' : 'وضع محلي');
+                }
               };
             } catch (_err) {
-              onStatus(false, 'محلي (Broadcast)');
+              onStatus(false, serverOrigin ? 'وضع HTTP الاحتياطي' : 'وضع محلي');
             }
           }
 
           openWs();
 
           return {
+            hasServer: function () {
+              return !!serverOrigin;
+            },
             joinOrCreate: function (roomCode) {
               activeRoom = normalizeRoomCode(roomCode);
               if (bc) bc.close();
               if (typeof BroadcastChannel !== 'undefined') {
                 bc = new BroadcastChannel('sadalink-' + activeRoom);
                 bc.onmessage = function (ev) {
-                  // Only use BroadcastChannel when WebSocket is not connected
-                  if (ws && ws.readyState === WebSocket.OPEN) return;
+                  if ((ws && ws.readyState === WebSocket.OPEN) || usingHttp) return;
                   if (ev.data && ev.data.fromId !== state.clientId) {
                     onMessage(ev.data, 'bc');
                   }
@@ -1708,6 +1834,9 @@
                     clientId: state.clientId,
                   })
                 );
+              } else if (serverOrigin) {
+                // Immediately use HTTP signaling so user never hangs if WS is blocked or still handshaking
+                joinViaHttp(activeRoom);
               } else if (bc) {
                 bc.postMessage({
                   type: role === 'host' ? 'bc-host-ready' : 'peer-joined',
@@ -1731,6 +1860,17 @@
                     payload: payload,
                   })
                 );
+              } else if (usingHttp && serverOrigin) {
+                fetch(serverOrigin + '/api/room/signal', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    roomCode: activeRoom,
+                    fromId: state.clientId,
+                    targetId: targetId,
+                    payload: payload,
+                  }),
+                }).catch(function () {});
               } else if (bc) {
                 bc.postMessage({
                   type: 'signal',
@@ -1755,6 +1895,7 @@
               }
             },
             leave: function () {
+              stopHttpPolling();
               if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'leave-room' }));
               }
@@ -1766,6 +1907,9 @@
             },
             destroy: function () {
               destroyed = true;
+              stopHttpPolling();
+              if (keepaliveTimer) clearInterval(keepaliveTimer);
+              if (reconnectTimer) clearTimeout(reconnectTimer);
               if (bc) bc.close();
               if (ws) ws.close();
             },
@@ -1784,7 +1928,11 @@
         async function ensureTxAudioContext() {
           if (!state.tx.audioCtx) {
             var AC = window.AudioContext || window.webkitAudioContext;
-            state.tx.audioCtx = new AC({ latencyHint: 'interactive', sampleRate: 48000 });
+            try {
+              state.tx.audioCtx = new AC({ latencyHint: 'interactive', sampleRate: 48000 });
+            } catch (_e) {
+              state.tx.audioCtx = new AC({ latencyHint: 'interactive' });
+            }
             state.tx.gainNode = state.tx.audioCtx.createGain();
             state.tx.gainNode.gain.value = Number(el.txGainSlider.value) / 100;
             state.tx.mediaDest = state.tx.audioCtx.createMediaStreamDestination();
@@ -1792,21 +1940,23 @@
 
             // Attach AudioWorklet for zero-buffer 128-sample capture
             if (state.tx.audioCtx.audioWorklet) {
-              var blob = new Blob([TX_WORKLET_CODE], { type: 'application/javascript' });
-              var url = URL.createObjectURL(blob);
-              await state.tx.audioCtx.audioWorklet.addModule(url);
-              URL.revokeObjectURL(url);
-              state.tx.workletNode = new AudioWorkletNode(state.tx.audioCtx, 'sada-tx-processor');
-              state.tx.workletNode.port.onmessage = function (ev) {
-                handleTxAudioSamples(ev.data);
-              };
-              state.tx.gainNode.connect(state.tx.workletNode);
-              // Keep worklet graph pulled via silent sink
-              var silentSink = state.tx.audioCtx.createGain();
-              silentSink.gain.value = 0;
-              state.tx.workletNode.connect(silentSink);
-              silentSink.connect(state.tx.audioCtx.destination);
-            } else {
+              try {
+                var blob = new Blob([TX_WORKLET_CODE], { type: 'application/javascript' });
+                var url = URL.createObjectURL(blob);
+                await state.tx.audioCtx.audioWorklet.addModule(url);
+                URL.revokeObjectURL(url);
+                state.tx.workletNode = new AudioWorkletNode(state.tx.audioCtx, 'sada-tx-processor');
+                state.tx.workletNode.port.onmessage = function (ev) {
+                  handleTxAudioSamples(ev.data);
+                };
+                state.tx.gainNode.connect(state.tx.workletNode);
+                var silentSink = state.tx.audioCtx.createGain();
+                silentSink.gain.value = 0;
+                state.tx.workletNode.connect(silentSink);
+                silentSink.connect(state.tx.audioCtx.destination);
+              } catch (_wErr) {}
+            }
+            if (!state.tx.workletNode && state.tx.audioCtx.createScriptProcessor) {
               var scriptNode = state.tx.audioCtx.createScriptProcessor(256, 1, 1);
               scriptNode.onaudioprocess = function (ev) {
                 handleTxAudioSamples(new Float32Array(ev.inputBuffer.getChannelData(0)));
@@ -2329,30 +2479,42 @@
         // 7. RECEIVER (AUDIO OUTPUT / SPEAKER) ENGINE
         // =========================================================================
         async function ensureRxAudioContext() {
-          if (!state.rx.audioCtx) {
-            var AC = window.AudioContext || window.webkitAudioContext;
-            state.rx.audioCtx = new AC({ latencyHint: 'interactive', sampleRate: 48000 });
-            state.rx.gainNode = state.rx.audioCtx.createGain();
-            state.rx.gainNode.gain.value = state.rx.isMuted ? 0 : Number(el.rxVolumeSlider.value) / 100;
-            state.rx.gainNode.connect(state.rx.audioCtx.destination);
+          try {
+            if (!state.rx.audioCtx) {
+              var AC = window.AudioContext || window.webkitAudioContext;
+              try {
+                state.rx.audioCtx = new AC({ latencyHint: 'interactive', sampleRate: 48000 });
+              } catch (_e) {
+                state.rx.audioCtx = new AC({ latencyHint: 'interactive' });
+              }
+              state.rx.gainNode = state.rx.audioCtx.createGain();
+              state.rx.gainNode.gain.value = state.rx.isMuted ? 0 : Number(el.rxVolumeSlider.value) / 100;
+              state.rx.gainNode.connect(state.rx.audioCtx.destination);
 
-            if (state.rx.audioCtx.audioWorklet) {
-              var blob = new Blob([RX_WORKLET_CODE], { type: 'application/javascript' });
-              var url = URL.createObjectURL(blob);
-              await state.rx.audioCtx.audioWorklet.addModule(url);
-              URL.revokeObjectURL(url);
-              state.rx.workletNode = new AudioWorkletNode(state.rx.audioCtx, 'sada-rx-processor');
-              state.rx.workletNode.port.postMessage({ type: 'jitter', frames: state.rx.jitterFrames });
-              state.rx.workletNode.connect(state.rx.gainNode);
+              if (state.rx.audioCtx.audioWorklet) {
+                try {
+                  var blob = new Blob([RX_WORKLET_CODE], { type: 'application/javascript' });
+                  var url = URL.createObjectURL(blob);
+                  await state.rx.audioCtx.audioWorklet.addModule(url);
+                  URL.revokeObjectURL(url);
+                  state.rx.workletNode = new AudioWorkletNode(state.rx.audioCtx, 'sada-rx-processor');
+                  state.rx.workletNode.port.postMessage({ type: 'jitter', frames: state.rx.jitterFrames });
+                  state.rx.workletNode.connect(state.rx.gainNode);
+                } catch (_workletErr) {
+                  state.rx.workletNode = null;
+                }
+              }
             }
+            if (state.rx.audioCtx.state === 'suspended') {
+              await state.rx.audioCtx.resume();
+            }
+            var base = (state.rx.audioCtx.baseLatency || 0) * 1000;
+            var out = (state.rx.audioCtx.outputLatency || 0) * 1000;
+            var totalHw = base + out;
+            el.rxHwLatencyMetric.textContent = (totalHw > 0 ? totalHw.toFixed(1) : '2.7') + ' ms';
+          } catch (_ctxErr) {
+            el.rxHwLatencyMetric.textContent = '-- ms';
           }
-          if (state.rx.audioCtx.state === 'suspended') {
-            await state.rx.audioCtx.resume();
-          }
-          var base = (state.rx.audioCtx.baseLatency || 0) * 1000;
-          var out = (state.rx.audioCtx.outputLatency || 0) * 1000;
-          var totalHw = base + out;
-          el.rxHwLatencyMetric.textContent = (totalHw > 0 ? totalHw.toFixed(1) : '2.7') + ' ms';
         }
 
         function handleIncomingPcmPacket(buf, sourceMode) {
@@ -2478,10 +2640,20 @@
           };
         }
 
+        var rxJoinTimeout = null;
+
+        function clearRxJoinTimeout() {
+          if (rxJoinTimeout) {
+            clearTimeout(rxJoinTimeout);
+            rxJoinTimeout = null;
+          }
+        }
+
         var rxSignal = createSignalingClient(
           'receiver',
           function (msg) {
             if (msg.type === 'room-joined') {
+              clearRxJoinTimeout();
               setStatus(el.rxStatusLabel, 'جاري المزامنة الفورية...', 'warn');
               el.joinRoomBtn.classList.add('hidden');
               el.leaveRoomBtn.classList.remove('hidden');
@@ -2497,6 +2669,7 @@
               rxSignal.sendRaw({ type: 'relay-rtt', ms: wsOneWay });
             } else if (msg.type === 'signal' && msg.payload) {
               if (msg.payload.type === 'offer') {
+                clearRxJoinTimeout();
                 cleanupRxPeer();
                 el.joinRoomBtn.classList.add('hidden');
                 el.leaveRoomBtn.classList.remove('hidden');
@@ -2532,11 +2705,13 @@
                 }
               }
             } else if (msg.type === 'host-left') {
+              clearRxJoinTimeout();
               cleanupRxPeer();
               setStatus(el.rxStatusLabel, 'أغلق المرسل الغرفة', 'warn');
               el.rxConnectedNote.className = 'notice-box';
               el.rxConnectedNote.textContent = 'أغلق جهاز الميكروفون الغرفة. أدخل رمزاً جديداً للاتصال.';
             } else if (msg.type === 'error') {
+              clearRxJoinTimeout();
               cleanupRxPeer();
               setStatus(el.rxStatusLabel, 'تعذر الاتصال', 'error');
               showError(el.rxErrorBox, msg.message || 'تعذر العثور على الغرفة');
@@ -2547,12 +2722,14 @@
             el.rxSignalingLabel.textContent = label;
           },
           function (arrayBuffer) {
+            clearRxJoinTimeout();
             handleIncomingPcmPacket(arrayBuffer, 'ws');
           }
         );
 
-        el.joinRoomBtn.addEventListener('click', async function () {
+        async function handleJoinRoom() {
           showError(el.rxErrorBox, '');
+          clearRxJoinTimeout();
           var code = normalizeRoomCode(el.rxRoomInput.value);
           el.rxRoomInput.value = code;
           if (!isValidRoomCode(code)) {
@@ -2564,9 +2741,30 @@
           state.rx.roomCode = code;
           setStatus(el.rxStatusLabel, 'جاري البحث عن الغرفة...', 'warn');
           rxSignal.joinOrCreate(code);
+
+          rxJoinTimeout = setTimeout(function () {
+            if (!state.rx.isConnected && !state.rx.pc) {
+              setStatus(el.rxStatusLabel, 'لم يتم العثور على الغرفة', 'error');
+              showError(
+                el.rxErrorBox,
+                rxSignal.hasServer()
+                  ? 'لم يتم العثور على غرفة نشطة بهذا الرمز، أو تعذر الاتصال بالخادم. تأكد من إنشاء الغرفة على الجهاز الأول أولاً ومن فتح نفس رابط الموقع على الجهازين.'
+                  : 'في وضع الملف المحلي بدون خادم، لا يمكن البحث عبر الشبكة. افتح نفس رابط الموقع المشترك على الجهازين أو استخدم تبويب «اتصال بلوتوث» للاقتران المباشر.'
+              );
+            }
+          }, 5500);
+        }
+
+        el.joinRoomBtn.addEventListener('click', handleJoinRoom);
+        el.rxRoomInput.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            handleJoinRoom();
+          }
         });
 
         el.leaveRoomBtn.addEventListener('click', function () {
+          clearRxJoinTimeout();
           if (state.rx.relayPingTimer) {
             clearInterval(state.rx.relayPingTimer);
             state.rx.relayPingTimer = null;
